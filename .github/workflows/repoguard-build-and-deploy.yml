@@ -1,0 +1,33 @@
+# Made with RepoGuard. Sending this pipeline again from RepoGuard replaces changes made here.
+name: Build and deploy
+on:
+  push:
+    branches:
+      - main
+  pull_request: {}
+  workflow_dispatch: {}
+permissions: {}
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  security-scan:
+    name: Security Scan
+    if: contains(fromJSON('["push"]'), github.event_name) && github.ref_type == 'branch' && (contains(fromJSON('["main"]'), github.ref_name))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Get the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Look for vulnerable libraries, secrets and unsafe settings
+        env:
+          RG_FOLDER: ""
+          RG_TRIVY: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          RG_SEVERITY: CRITICAL
+          RG_EXIT: "1"
+        run: |
+          docker run --rm --volume "$GITHUB_WORKSPACE:/src:ro" "$RG_TRIVY" fs --no-progress --scanners vuln,secret,misconfig --severity "$RG_SEVERITY" --exit-code "$RG_EXIT" "/src/$RG_FOLDER"
