@@ -18,16 +18,88 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      checks: read
+    steps:
+      - name: Wait for the RepoGuard scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RG_APP: repoguard-117267
+          RG_FAIL_ON: CRITICAL
+          RG_MINUTES: "20"
+          RG_PAUSE: "15"
+          RG_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+          RG_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          if [ "$RG_FAIL_ON" = NEVER ]; then echo "::notice::RepoGuard scans this commit by itself. This pipeline does not wait for the result."; exit 0; fi
+          kind=push
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then kind=pull_request; fi
+          if [ "$kind" = push ] && [ "$GITHUB_REF_TYPE" = branch ] && [ -n "$RG_BRANCH" ] && [ "$GITHUB_REF_NAME" != "$RG_BRANCH" ]; then fail "RepoGuard scans pull requests and the branch $RG_BRANCH, not $GITHUB_REF_NAME."; fi
+          branch=$(jq -rn --arg name "$GITHUB_REF_NAME" '$name | split("/") | map(@uri) | join("/")')
+          deadline=$((SECONDS + RG_MINUTES * 60 - 30))
+          echo "Waiting for RepoGuard to scan $RG_COMMIT"
+          while true; do
+            found=$(gh api "repos/$GITHUB_REPOSITORY/commits/$RG_COMMIT/check-runs?check_name=RepoGuard&filter=all&per_page=100" | jq -r --arg app "$RG_APP" --arg kind "$kind:" '[.check_runs[] | select(.app.slug == $app and ((.external_id // "") | startswith($kind)))] | max_by(.id) | .external_id // ""') || found=""
+            case "$found" in
+              "$kind:done:"*) break ;;
+              "$kind:unfinished") fail "RepoGuard could not finish checking this commit. The RepoGuard check on the commit says why. Scan again in RepoGuard, then run this job again." ;;
+              "")
+                if [ "$kind" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; then
+                  newest=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha) || newest=""
+                  if [ -n "$newest" ] && [ "$newest" != "$RG_COMMIT" ]; then fail "A newer commit replaced this one before RepoGuard scanned it. See the run for the newest commit."; fi
+                fi ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then fail "RepoGuard sent no result within $RG_MINUTES minutes. Check that RepoGuard is running and scans this repository, then run this job again."; fi
+            sleep "$RG_PAUSE"
+          done
+          IFS=: read -r _ _ critical high medium <<< "$found"
+          if ! [[ "$critical:$high:$medium" =~ ^[0-9]+:[0-9]+:[0-9]+$ ]]; then fail "RepoGuard sent a result this pipeline cannot read. Send the pipeline again from RepoGuard."; fi
+          echo "RepoGuard found $critical critical, $high high and $medium medium."
+          count=$critical
+          if [ "$RG_FAIL_ON" != CRITICAL ]; then count=$((count + high)); fi
+          if [ "$RG_FAIL_ON" = MEDIUM ]; then count=$((count + medium)); fi
+          if [ "$count" -gt 0 ]; then fail "Stopped: $count open findings are serious enough to stop this pipeline. Open the RepoGuard check on this commit to see them."; fi
+  build-image:
+    name: Build image
+    needs:
+      - security-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Get the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Look for vulnerable libraries, secrets and unsafe settings
+      - name: Build the image
+        id: build
         env:
           RG_FOLDER: ""
-          RG_TRIVY: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
-          RG_SEVERITY: CRITICAL
-          RG_EXIT: "1"
+          RG_DOCKERFILE: Dockerfile.backend
+          RG_TARGET: ""
+          RG_REPOSITORY: ""
+          RG_ARGS: ""
+          RG_REGISTRY: ghcr.io
+          RG_USERNAME: ${{ github.actor }}
+          RG_PASSWORD: ${{ github.event_name != 'pull_request' && github.token || '' }}
         run: |
-          docker run --rm --volume "$GITHUB_WORKSPACE:/src:ro" "$RG_TRIVY" fs --no-progress --scanners vuln,secret,misconfig --severity "$RG_SEVERITY" --exit-code "$RG_EXIT" "/src/$RG_FOLDER"
+          set -euo pipefail
+          image="$RG_REGISTRY/${RG_REPOSITORY:-${GITHUB_REPOSITORY,,}}"
+          args=(--file "./$RG_DOCKERFILE")
+          if [ -n "$RG_TARGET" ]; then args+=(--target "$RG_TARGET"); fi
+          for name in $RG_ARGS; do args+=(--build-arg "$name"); done
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            docker buildx build "${args[@]}" "./$RG_FOLDER"
+            echo "Built to check it. Images are not pushed from pull requests."
+            exit 0
+          fi
+          printf '%s' "$RG_PASSWORD" | docker login "$RG_REGISTRY" --username "$RG_USERNAME" --password-stdin
+          docker buildx build "${args[@]}" --push --metadata-file "$RUNNER_TEMP/image.json" --tag "$image:$GITHUB_SHA" "./$RG_FOLDER"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/image.json")" >> "$GITHUB_OUTPUT"
